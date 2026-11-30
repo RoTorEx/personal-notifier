@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Back off repeated collection, review and delivery failures, and queue one private owner alert per sustained failure.
+- Let later notices deliver while failed rows wait and keep request data out of retry diagnostics.
+
 ## [0.6.9] - 2026-11-23
 
 - Round temperature readings to one decimal place in Home and its alerts.

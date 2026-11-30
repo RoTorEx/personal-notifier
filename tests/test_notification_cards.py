@@ -122,13 +122,13 @@ async def test_only_explicit_photo_rejection_falls_back_to_text(app, ambiguous):
         return await original(bot, method, timeout)
 
     transport.make_request = fail_photo
+    await notifier.deliver()
     if ambiguous:
-        with pytest.raises(TelegramNetworkError):
-            await notifier.deliver()
-        assert notifier.store.one("SELECT telegram_id FROM feed_notices")["telegram_id"] is None
+        row = notifier.store.one("SELECT source,event_id,telegram_id FROM feed_notices")
+        assert row["telegram_id"] is None
+        assert notifier.retries.remaining(f"notice:{row['source']}:{row['event_id']}") > 0
         assert not any(isinstance(m, SendMessage) for m in transport.calls)
     else:
-        await notifier.deliver()
         assert any(isinstance(m, SendMessage) for m in transport.calls)
         assert notifier.store.one("SELECT telegram_id FROM feed_notices")["telegram_id"] is not None
 

@@ -6,6 +6,7 @@ import asyncio
 import fcntl
 import json
 import logging
+import math
 import os
 import signal
 import time
@@ -14,7 +15,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import (
     BotCommand,
     BotCommandScopeChat,
@@ -26,7 +27,8 @@ from aiogram.types import (
 from personal_notifier.client import CoreClient, ReadOnlyCoreClient
 from personal_notifier.config import Settings
 from personal_notifier.feeds import FeedClient, validate_page
-from personal_notifier.pacing import ChatPacer
+from personal_notifier.pacing import ChatPacer, defer_writes, writes_resume_at
+from personal_notifier.retries import SOURCE_RETRY_CEILING, RetryBook
 from personal_notifier.store import BotStore
 
 log = logging.getLogger(__name__)
@@ -77,6 +79,7 @@ class Notifier:
         settings.validate_web_url()
         settings.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.store = BotStore(settings.data_dir / "bot.db")
+        self.retries = RetryBook(self.store)
         self.store.db.executescript("""
             CREATE TABLE IF NOT EXISTS notifier_notices(
                 event_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, body TEXT NOT NULL,
@@ -327,133 +330,188 @@ class Notifier:
         return heads
 
     async def deliver(self):
-        # Merge sources into one paced queue; old Core receipts stay authoritative.
+        # Select only due rows so a failed send cannot take every slot on every pass.
+        now = time.time()
+        if writes_resume_at(self.store) > now:
+            return
+        blocked_owner = f"blocked:{self.settings.allowed_user_id}"
+        owner_can_receive = self.retries.deadline(blocked_owner) <= now
+        queue_sources = {source.name: source.topic for source in self.settings.sources if source.queue}
+        queue_names = ",".join("?" for _ in queue_sources) or "NULL"
         rows = self.store.rows(
-            """
+            f"""
             SELECT 'vibecoding' AS source,event_id,body,'' AS url,session_id,1 AS priority,created,NULL AS presentation,'' AS event_type
-            FROM notifier_notices WHERE telegram_id IS NULL AND ?
+            FROM notifier_notices AS notice WHERE telegram_id IS NULL AND ?
+            AND NOT EXISTS (
+                SELECT 1 FROM notifier_failures
+                WHERE operation='notice:vibecoding:' || notice.event_id AND retry_at>?
+            )
             UNION ALL
             SELECT source,event_id,body,url,NULL AS session_id,priority,created,presentation,event_type
-            FROM feed_notices WHERE telegram_id IS NULL AND suppressed=0 AND retry_at<=?
+            FROM feed_notices AS notice WHERE telegram_id IS NULL AND suppressed=0 AND retry_at<=?
+            AND (? OR source IN ({queue_names}))
+            AND NOT EXISTS (
+                SELECT 1 FROM notifier_failures
+                WHERE operation='notice:' || notice.source || ':' || notice.event_id AND retry_at>?
+            )
             ORDER BY priority DESC,created,event_id LIMIT 10
         """,
-            (int(self.settings.core_enabled), time.time()),
+            (
+                int(self.settings.core_enabled and owner_can_receive),
+                now,
+                now,
+                owner_can_receive,
+                *queue_sources,
+                now,
+            ),
         )
-        queue_sources = {source.name: source.topic for source in self.settings.sources if source.queue}
         for row in rows:
-            if row["source"] in queue_sources:
-                if row["event_type"].endswith(".queue.reminder") or row["body"].startswith(
-                    ("🏠 Housing reminder", "Housing reminder")
-                ):
-                    with self.store.db:
-                        self.store.db.execute(
-                            "UPDATE feed_notices SET suppressed=1 WHERE source=? AND event_id=?",
-                            (row["source"], row["event_id"]),
-                        )
-                    log.info("housing.reminder_suppressed source=%s event=%s", row["source"], row["event_id"])
-                    continue
-                pending = False
-                blocked_only = True
-                owner_message = None
-                for recipient in self.audience.recipients(
-                    row["event_id"], row["source"], queue_sources[row["source"]]
-                ):
-                    receipt = self.store.one(
-                        "SELECT telegram_id FROM housing_receipts WHERE source=? AND event_id=? AND recipient=?",
-                        (row["source"], row["event_id"], recipient),
-                    )
-                    skipped = self.store.one(
-                        "SELECT 1 FROM housing_skips WHERE source=? AND event_id=? AND recipient=?",
-                        (row["source"], row["event_id"], recipient),
-                    )
-                    if skipped:
-                        continue
-                    if receipt:
-                        if recipient == self.settings.allowed_user_id:
-                            owner_message = receipt["telegram_id"]
-                        continue
-                    try:
-                        sent = await self.review.summary(
-                            row["source"], row["body"], recipient, event_id=row["event_id"]
-                        )
-                        if sent is None:
-                            with self.store.db:
-                                self.store.db.execute(
-                                    "INSERT OR IGNORE INTO housing_skips VALUES(?,?,?,?,?)",
-                                    (
-                                        row["source"],
-                                        row["event_id"],
-                                        recipient,
-                                        "no_live_new_items" if " new ·" in row["body"] else "empty_queue",
-                                        time.time(),
-                                    ),
-                                )
-                            log.info(
-                                "housing.notice_skipped recipient=%s event=%s",
-                                recipient,
-                                row["event_id"],
-                            )
-                            continue
-                        with self.store.db:
-                            self.store.db.execute(
-                                "INSERT OR IGNORE INTO housing_receipts VALUES(?,?,?,?)",
-                                (row["source"], row["event_id"], recipient, sent.message_id),
-                            )
-                        self.store.set(f"housing_notice:{row['source']}:{recipient}", str(time.time()))
-                        log.info(
-                            "housing.delivered source=%s event=%s recipient=%s",
-                            row["source"],
-                            row["event_id"],
-                            recipient,
-                        )
-                        if recipient == self.settings.allowed_user_id:
-                            owner_message = sent.message_id
-                    except Exception as error:
-                        pending = True
-                        blocked_only = blocked_only and isinstance(error, TelegramForbiddenError)
-                        log.warning(
-                            "housing.delivery_failed recipient=%s error=%s reason=%s",
-                            recipient,
-                            type(error).__name__,
-                            getattr(error, "message", type(error).__name__),
-                        )
-                if pending and blocked_only:
-                    # Keep the owed recipient receipt pending, without a hot loop
-                    # or starving newer notices behind ten blocked old rows.
-                    with self.store.db:
-                        self.store.db.execute(
-                            "UPDATE feed_notices SET retry_at=? WHERE source=? AND event_id=?",
-                            (time.time() + 3600, row["source"], row["event_id"]),
-                        )
-                if not pending:
-                    with self.store.db:
-                        if owner_message:
-                            self.store.db.execute(
-                                "UPDATE feed_notices SET telegram_id=? WHERE source=? AND event_id=?",
-                                (owner_message, row["source"], row["event_id"]),
-                            )
-                        else:
-                            # Per-recipient receipts/skips remain authoritative; no fake Telegram ID.
-                            self.store.db.execute(
-                                "UPDATE feed_notices SET suppressed=1 WHERE source=? AND event_id=?",
-                                (row["source"], row["event_id"]),
-                            )
-                continue
-            elif row["presentation"]:
-                sent = await self.send_card(json.loads(row["presentation"]))
-            else:
-                sent = await self.send(row["body"], row["session_id"], url=row["url"])
-            with self.store.db:
-                if row["source"] == "vibecoding":
-                    self.store.db.execute(
-                        "UPDATE notifier_notices SET telegram_id=? WHERE event_id=?",
-                        (sent.message_id, row["event_id"]),
-                    )
+            if writes_resume_at(self.store) > time.time():
+                break
+            operation = f"notice:{row['source']}:{row['event_id']}"
+            try:
+                if row["source"] in queue_sources:
+                    await self.deliver_queue_notice(row, queue_sources[row["source"]])
+                elif self.retries.deadline(blocked_owner) <= time.time():
+                    await self.deliver_notice(row)
                 else:
-                    self.store.db.execute(
-                        "UPDATE feed_notices SET telegram_id=? WHERE source=? AND event_id=?",
-                        (sent.message_id, row["source"], row["event_id"]),
+                    continue
+            except Exception as error:
+                self.retry_write(operation, f"delivery of {row['source']} event {row['event_id']}", error)
+            else:
+                self.retries.recovered(operation)
+
+    def retry_write(self, operation: str, label: str, error: Exception, *, alert: bool = True) -> float:
+        if isinstance(error, TelegramRetryAfter):
+            defer_writes(self.store, error.retry_after)
+            alert = False
+        return self.retries.failed(operation, label, error, interval=1, alert=alert)
+
+    async def deliver_notice(self, row):
+        if row["presentation"]:
+            sent = await self.send_card(json.loads(row["presentation"]))
+        else:
+            sent = await self.send(row["body"], row["session_id"], url=row["url"])
+        with self.store.db:
+            if row["source"] == "vibecoding":
+                self.store.db.execute(
+                    "UPDATE notifier_notices SET telegram_id=? WHERE event_id=?",
+                    (sent.message_id, row["event_id"]),
+                )
+            else:
+                self.store.db.execute(
+                    "UPDATE feed_notices SET telegram_id=? WHERE source=? AND event_id=?",
+                    (sent.message_id, row["source"], row["event_id"]),
+                )
+
+    async def deliver_queue_notice(self, row, topic):
+        if row["event_type"].endswith(".queue.reminder") or row["body"].startswith(
+            ("🏠 Housing reminder", "Housing reminder")
+        ):
+            with self.store.db:
+                self.store.db.execute(
+                    "UPDATE feed_notices SET suppressed=1 WHERE source=? AND event_id=?",
+                    (row["source"], row["event_id"]),
+                )
+            log.info("housing.reminder_suppressed source=%s event=%s", row["source"], row["event_id"])
+            return
+        source, event_id = row["source"], row["event_id"]
+        retry_prefix = f"recipient:{source}:{event_id}:"
+        deferred = []
+        owner_message = None
+        for recipient in self.audience.recipients(event_id, source, topic):
+            receipt = self.store.one(
+                "SELECT telegram_id FROM housing_receipts WHERE source=? AND event_id=? AND recipient=?",
+                (source, event_id, recipient),
+            )
+            skipped = self.store.one(
+                "SELECT 1 FROM housing_skips WHERE source=? AND event_id=? AND recipient=?",
+                (source, event_id, recipient),
+            )
+            if skipped:
+                continue
+            if receipt:
+                if recipient == self.settings.allowed_user_id:
+                    owner_message = receipt["telegram_id"]
+                continue
+            operation = retry_prefix + str(recipient)
+            blocked = f"blocked:{recipient}"
+            deadline = max(
+                self.retries.deadline(operation), self.retries.deadline(blocked), writes_resume_at(self.store)
+            )
+            if deadline > time.time():
+                deferred.append(deadline)
+                continue
+            try:
+                message_id = await self.deliver_queue_recipient(row, recipient)
+            except TelegramForbiddenError as error:
+                self.retries.recovered(operation)
+                deferred.append(
+                    self.retries.failed(
+                        blocked,
+                        f"queue delivery to recipient {recipient}",
+                        error,
+                        interval=3600,
+                        ceiling=3600,
+                        alert=False,
                     )
+                )
+            except Exception as error:
+                label = f"delivery of {source} event {event_id} to recipient {recipient}"
+                deferred.append(self.retry_write(operation, label, error))
+            else:
+                self.retries.recovered(operation)
+                if message_id is not None:
+                    self.retries.recovered(blocked)
+                    if recipient == self.settings.allowed_user_id:
+                        owner_message = message_id
+        with self.store.db:
+            if deferred:
+                self.store.db.execute(
+                    "UPDATE feed_notices SET retry_at=? WHERE source=? AND event_id=?",
+                    (min(deferred), source, event_id),
+                )
+                return
+            if owner_message is not None:
+                self.store.db.execute(
+                    "UPDATE feed_notices SET telegram_id=? WHERE source=? AND event_id=?",
+                    (owner_message, source, event_id),
+                )
+            else:
+                # Per-recipient receipts/skips remain authoritative.
+                self.store.db.execute(
+                    "UPDATE feed_notices SET suppressed=1 WHERE source=? AND event_id=?",
+                    (source, event_id),
+                )
+            self.store.db.execute(
+                "DELETE FROM notifier_failures WHERE operation GLOB ?", (retry_prefix + "*",)
+            )
+
+    async def deliver_queue_recipient(self, row, recipient):
+        source, event_id = row["source"], row["event_id"]
+        sent = await self.review.summary(source, row["body"], recipient, event_id=event_id)
+        if sent is None:
+            with self.store.db:
+                self.store.db.execute(
+                    "INSERT OR IGNORE INTO housing_skips VALUES(?,?,?,?,?)",
+                    (
+                        source,
+                        event_id,
+                        recipient,
+                        "no_live_new_items" if " new ·" in row["body"] else "empty_queue",
+                        time.time(),
+                    ),
+                )
+            log.info("housing.notice_skipped recipient=%s event=%s", recipient, event_id)
+            return None
+        with self.store.db:
+            self.store.db.execute(
+                "INSERT OR IGNORE INTO housing_receipts VALUES(?,?,?,?)",
+                (source, event_id, recipient, sent.message_id),
+            )
+        self.store.set(f"housing_notice:{source}:{recipient}", str(time.time()))
+        log.info("housing.delivered source=%s event=%s recipient=%s", source, event_id, recipient)
+        return sent.message_id
 
     async def housing_guide(self, recipient):
         key = f"housing_guide:v1:{recipient}"
@@ -484,30 +542,56 @@ class Notifier:
         except TimeoutError:
             pass
 
+    async def ready_to_retry(self, operation: str) -> bool:
+        if delay := self.retries.remaining(operation):
+            await self.pause(delay)
+        return not self.stop.is_set()
+
     async def core_loop(self):
-        while not self.stop.is_set():
+        operation = "core"
+        while await self.ready_to_retry(operation):
             try:
                 await self.snapshot()
                 await self.collect()
                 self.store.set("source_success:vibecoding", str(time.time()))
             except Exception as error:
-                log.warning("Vibecoding collection will retry: %s", type(error).__name__)
-            await self.pause(3)
+                self.retries.failed(operation, "Vibecoding collection", error, interval=3)
+            else:
+                self.retries.recovered(operation)
+                await self.pause(3)
 
     async def feed_loop(self, source):
+        operation = f"feed:{source.name}"
+        interval = source.poll_seconds
         while not self.stop.is_set():
+            scheduled_at = None
             if source.queue:
-                await self.pause(source.poll_seconds - time.time() % source.poll_seconds)
+                now = time.time()
+                next_poll = (math.floor(now / interval) + 1) * interval
+                retry_slot = math.ceil(self.retries.deadline(operation) / interval) * interval
+                scheduled_at = max(next_poll, retry_slot)
+                await self.pause(scheduled_at - now)
                 if self.stop.is_set():
                     break
+            elif not await self.ready_to_retry(operation):
+                break
             try:
                 log.info("feed.poll_started source=%s", source.name)
                 await self.collect_feed(source)
                 self.store.set("source_success:" + source.name, str(time.time()))
             except Exception as error:
-                log.warning("Source %s will retry: %s", source.name, type(error).__name__)
-            if not source.queue:
-                await self.pause(source.poll_seconds)
+                self.retries.failed(
+                    operation,
+                    f"collection from {source.name}",
+                    error,
+                    interval=interval,
+                    ceiling=SOURCE_RETRY_CEILING,
+                    scheduled_at=scheduled_at,
+                )
+            else:
+                self.retries.recovered(operation)
+                if not source.queue:
+                    await self.pause(interval)
 
     async def home_loop(self):
         assert self.home is not None
@@ -529,18 +613,46 @@ class Notifier:
             log.info("home.polled fresh=%s fast=%s", state.get("fresh"), state.get("fast", False))
             await self.pause(max(1, interval - (time.time() - now)))
 
+    async def deliver_retry_alert(self):
+        if (
+            max(
+                writes_resume_at(self.store),
+                self.retries.deadline(f"blocked:{self.settings.allowed_user_id}"),
+            )
+            > time.time()
+        ):
+            return
+        alert = self.retries.next_alert()
+        if not alert:
+            return
+        try:
+            sent = await self.send(alert["body"])
+        except Exception as error:
+            self.retry_write(
+                f"alert:{alert['id']}", f"delivery of owner alert {alert['id']}", error, alert=False
+            )
+        else:
+            self.retries.alert_sent(alert["id"], sent.message_id)
+
     async def notifications(self):
+        operation = "delivery"
         # Delivery is independent of slow or unavailable source requests.
         while not self.stop.is_set():
-            try:
-                await self.deliver()
-            except Exception as error:
-                log.warning("Delivery will retry: %s", type(error).__name__)
+            if not self.retries.remaining(operation):
+                try:
+                    await self.deliver()
+                except Exception as error:
+                    self.retries.failed(operation, "notification queue", error, interval=1)
+                else:
+                    self.retries.recovered(operation)
+            await self.deliver_retry_alert()
             self.store.set("poll_heartbeat", str(time.time()))
             await self.pause(1)
 
     async def updates_loop(self):
-        while not self.stop.is_set():
+        operation = "telegram:updates"
+        while await self.ready_to_retry(operation):
+            label = "Telegram update polling"
             try:
                 updates = await self.bot.get_updates(
                     offset=int(self.store.get("review_update_offset", "0")),
@@ -549,10 +661,15 @@ class Notifier:
                     request_timeout=30,
                 )
                 for update in updates:
+                    label = f"handling Telegram update {update.update_id}"
                     await self.handle(update)
                     self.store.set("review_update_offset", str(update.update_id + 1))
             except Exception as error:
-                log.warning("Owner review will retry: %s", type(error).__name__)
+                self.retries.failed(
+                    operation, label, error, interval=2, alert=not isinstance(error, TelegramRetryAfter)
+                )
+            else:
+                self.retries.recovered(operation)
                 await self.pause(2)
 
     async def run(self):

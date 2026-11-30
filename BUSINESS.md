@@ -143,6 +143,9 @@ Core polls every three seconds; the housing feed polls every 900 seconds on
 quarter-hour clock boundaries, without a startup burst or offset. Generic feeds keep
 their configured interval. Delivery runs every second, while owner buttons remain
 immediate and independent of scheduled feed capture.
+Sustained failures back off independently and queue one alert for the configured
+owner per incident. Failed notice deliveries retain their pending state and
+receipts while later due notices proceed. See [Retry incidents](docs/OPERATIONS.md#retry-incidents).
 The shared 1.05-second Telegram write pacer covers sends and edits. Source liveness
 is distinct from process health, which checks this PID/instance and a 120-second
 heartbeat. Runtime remains a separate Compose project under /srv/personal-notifier,
