@@ -52,6 +52,8 @@ def main():
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("aiohttp").setLevel(logging.CRITICAL)
+    if os.environ.get("PERSONAL_NOTIFIER_RETRY_DEBUG") == "1":
+        logging.getLogger("personal_notifier.retries").setLevel(logging.DEBUG)
     try:
         asyncio.run(run(settings))
     except KeyboardInterrupt:

@@ -39,6 +39,32 @@ migration. Reconcile cursors and delivery receipts before restoring older data.
 Activity goes to the existing container journal. Never log listing descriptions,
 public phone numbers, tokens or incoming text.
 
+## Retry incidents
+
+Collection, Telegram review and notice delivery double the delay between failed attempts. The
+delay starts at the normal interval for the operation and caps at five minutes, or one hour
+for feeds with shorter polling intervals. A longer configured interval remains the minimum.
+Queue feed retries stay on scheduled boundaries, using the scheduled poll time as the
+reference. Telegram flood waits can extend the delay and pause all paced writes.
+An invalid event page leaves its source cursor at the last committed page. A failed Telegram
+review update stays pending at its offset. Failed notice rows wait independently, so later
+notices can continue, and accepted recipients retain their receipts. A queue subscriber
+blocked by Telegram waits one hour across notices while other recipients continue.
+
+Three consecutive failures at the same code location with the same exception type queue one
+alert to the configured owner. The count is per source, review operation or pending
+notice delivery, with queue deliveries tracked per recipient.
+Success closes the incident and resets the delay for a future one. Pending alerts, retry state
+and confirmed alert receipts survive restarts. Alerts use the same Telegram transport, so a
+Telegram outage delays the alert until the transport recovers. A lost Telegram acceptance can
+leave a send unconfirmed. Expected flood waits and blocked queue subscribers use their existing
+cooldowns without owner alerts.
+
+Warnings include the operation, exception type and next delay. To log redacted stack frames,
+set PERSONAL_NOTIFIER_RETRY_DEBUG=1 in the notifier process environment. The stack includes
+file names, functions and line numbers. Raw exception messages, local variables, request
+payloads and credentials stay out of these diagnostics.
+
 ## Missing product notifications
 
 Compare source last-success timestamps and actual queue/event membership with

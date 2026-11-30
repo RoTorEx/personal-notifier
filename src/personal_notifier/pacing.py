@@ -17,6 +17,15 @@ from personal_notifier.store import BotStore
 log = logging.getLogger(__name__)
 
 
+def writes_resume_at(store: BotStore) -> float:
+    return float(store.get("telegram_retry_until", "0"))
+
+
+def defer_writes(store: BotStore, seconds: float) -> None:
+    deadline = max(writes_resume_at(store), time.time() + seconds)
+    store.set("telegram_retry_until", str(deadline))
+
+
 class ChatPacer(BaseRequestMiddleware):
     def __init__(self, store: BotStore, owner: int, allowed=None):
         self.store, self.owner = store, owner
@@ -30,7 +39,7 @@ class ChatPacer(BaseRequestMiddleware):
 
     @property
     def remaining(self) -> float:
-        return max(0, float(self.store.get("telegram_retry_until", "0")) - time.time())
+        return max(0, writes_resume_at(self.store) - time.time())
 
     async def __call__(
         self,
@@ -59,7 +68,7 @@ class ChatPacer(BaseRequestMiddleware):
             try:
                 return await make_request(bot, method)
             except TelegramRetryAfter as exc:
-                self.store.set("telegram_retry_until", str(time.time() + exc.retry_after))
+                defer_writes(self.store, exc.retry_after)
                 log.warning(
                     "Telegram chat writes paused for %s seconds; input and queues retained", exc.retry_after
                 )

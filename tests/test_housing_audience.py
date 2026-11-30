@@ -203,7 +203,9 @@ async def test_each_recipient_gets_one_delivery_and_core_stays_owner_only(pair):
     assert len(pair.store.rows("SELECT * FROM housing_receipts")) == 2
 
 
-async def test_partial_failure_never_repeats_successful_recipient(pair):
+async def test_partial_failure_never_repeats_successful_recipient(pair, monkeypatch):
+    import time
+
     await enroll_housing(pair)
     with pair.store.db:
         pair.store.db.execute(
@@ -220,6 +222,10 @@ async def test_partial_failure_never_repeats_successful_recipient(pair):
 
     pair.review.summary = flaky
     await pair.deliver()
+    await pair.deliver()
+    assert attempts == [42, 99]
+    due = pair.store.one("SELECT retry_at FROM feed_notices")["retry_at"]
+    monkeypatch.setattr(time, "time", lambda: due)
     await pair.deliver()
     assert attempts == [42, 99, 99]
 
@@ -396,7 +402,7 @@ async def test_market_uses_same_collection_ui_and_scopes_as_housing(pair):
     assert len(pair.feeds["astronomy"].calls) == before
 
 
-async def test_forbidden_recipient_is_deferred_without_starving_owner_or_fake_receipt(pair):
+async def test_forbidden_recipient_is_deferred_without_starving_owner_or_fake_receipt(pair, monkeypatch):
     import time
 
     from aiogram.exceptions import TelegramForbiddenError
@@ -425,14 +431,15 @@ async def test_forbidden_recipient_is_deferred_without_starving_owner_or_fake_re
     await pair.deliver()
     assert len(pair.store.rows("SELECT * FROM housing_receipts WHERE recipient=42")) == 11
     assert not pair.store.rows("SELECT * FROM housing_receipts WHERE recipient=99")
-    assert attempts.count(99) == 11
+    assert attempts.count(99) == 1
     assert pair.store.one("SELECT MIN(retry_at) AS retry_at FROM feed_notices")["retry_at"] > time.time()
     before = len(attempts)
     await pair.deliver()
     assert len(attempts) == before
     blocked = False
-    with pair.store.db:
-        pair.store.db.execute("UPDATE feed_notices SET retry_at=0 WHERE event_id=1")
+    due = pair.store.one("SELECT MAX(retry_at) AS due FROM feed_notices")["due"]
+    monkeypatch.setattr(time, "time", lambda: due)
+    await pair.deliver()
     await pair.deliver()
     assert len(pair.store.rows("SELECT * FROM housing_receipts WHERE recipient=42")) == 11
-    assert len(pair.store.rows("SELECT * FROM housing_receipts WHERE recipient=99")) == 1
+    assert len(pair.store.rows("SELECT * FROM housing_receipts WHERE recipient=99")) == 11
