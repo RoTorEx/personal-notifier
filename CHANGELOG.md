@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.10] - 2026-11-30
+
 - Back off repeated collection, review and delivery failures, and queue one private owner alert per sustained failure.
 - Let later notices deliver while failed rows wait and keep request data out of retry diagnostics.
 
