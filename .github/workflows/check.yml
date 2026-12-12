@@ -18,7 +18,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: RoTorEx/vibecoding-core
-          ref: 2ca675857c57c39f72bbea2c58ca634469c8d20b
+          ref: 616fb917a41505ce02fd5318bbe237e868c6af28
           path: vibecoding-core
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
