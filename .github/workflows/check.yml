@@ -34,3 +34,4 @@ jobs:
       - name: Build notifier wheel
         working-directory: personal-notifier
         run: uv build --wheel --out-dir "$RUNNER_TEMP/notifier-dist"
+
